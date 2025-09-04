@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Loop2Go — Mixer FX + Playhead</title>
+<style>
+  :root {
+    --bg:#0b1220;
+    --panel:#0f1a31;
+    --neon:#20e0ff;
+    --neon2:#9be7ff;
+    --ok:#2be675;
+    --warn:#ffd33d;
+    --blend:#ff9a2b; /* orange for active+playhead */
+    --muted:#ff3b57;
+    --step:#243456;
+    --step-on:#1b5e20;
+    --step-off:#2a3d66;
+    --text:#dff7ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin:0; padding:16px;
+    background: radial-gradient(1200px 600px at 30% -10%, #0b274b 0%, #0b1220 42%, #070c17 100%);
+    color: var(--text);
+    font-family: Inter, ui-sans-serif, system-ui, Segoe UI, Roboto, Helvetica, Arial;
+  }
+  h1 { margin: 0 0 8px; font-size: 18px; color: var(--neon2); text-align:center; }
+  .sub { text-align:center; font-size:12px; opacity:0.75; margin-bottom:14px; }
+  .transport {
+    display:flex; align-items:center; justify-content:center; gap:8px; margin-bottom:10px;
+  }
+  .btn {
+    border:1px solid rgba(32,224,255,0.25);
+    background: transparent;
+    color: var(--neon);
+    padding:8px 12px; border-radius:10px; cursor:pointer;
+    box-shadow:0 0 12px rgba(32,224,255,0.12) inset, 0 0 8px rgba(32,224,255,0.08);
+  }
+  .btn:active { transform: translateY(1px); }
+  .bpm { display:flex; align-items:center; gap:6px; }
+  input[type=number]{
+    width:76px; text-align:center;
+    border:1px solid rgba(32,224,255,0.2); background:transparent; color:var(--text);
+    padding:6px 8px; border-radius:8px;
+  }
+
+  /* Mixer strip layout */
+  .mixer {
+    display:flex; gap:12px; overflow-x:auto; padding-bottom:8px;
+    scroll-snap-type: x mandatory;
+  }
+  .strip {
+    flex: 0 0 320px; scroll-snap-align: start;
+    background: linear-gradient(180deg, rgba(15,26,49,0.85), rgba(9,16,33,0.85));
+    border:1px solid rgba(32,224,255,0.09);
+    border-radius:14px; padding:12px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.25), inset 0 0 40px rgba(32,224,255,0.05);
+  }
+  .strip h2 {
+    margin: 0 0 8px; font-size:14px; color: var(--neon2); text-align:center;
+  }
+  select {
+    width:100%; background:transparent; color:var(--neon);
+    border:1px solid rgba(32,224,255,0.18); border-radius:10px;
+    padding:8px; margin-bottom:10px;
+  }
+  .row {
+    display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px;
+  }
+  .knob-wrap {
+    width:110px; text-align:center;
+  }
+  canvas.knob {
+    width:100px; height:100px; display:block; margin:0 auto 4px; border-radius:50%;
+    box-shadow:0 0 12px rgba(32,224,255,0.18);
+    touch-action:none; cursor:pointer;
+  }
+  .readout {
+    font-size:12px; color: var(--ok);
+  }
+  .mute {
+    min-width:72px;
+    border:1px solid rgba(255,59,87,0.35);
+    color:#fff; background: rgba(255,59,87,0.08);
+    padding:10px 12px; border-radius:10px; cursor:pointer;
+  }
+  .mute.muted {
+    background: var(--muted); border-color: var(--muted);
+    box-shadow: 0 0 16px rgba(255,59,87,0.45);
+  }
+
+  /* Grid (8x8) */
+  .grid { display:grid; grid-template-columns: repeat(8, 32px); grid-auto-rows:32px; gap:6px; justify-content:center; }
+  .cell {
+    width:32px; height:32px; border-radius:6px;
+    background: var(--step-off);
+    border:1px solid rgba(32,224,255,0.08);
+    box-shadow: inset 0 -8px 18px rgba(0,0,0,0.35);
+    cursor: pointer;
+    transition: background 80ms linear, outline 80ms linear;
+  }
+  .cell.active { background: var(--step-on); }
+  .cell.playhead { background: var(--warn); }                /* yellow */
+  .cell.active.playhead { background: var(--blend); }        /* orange */
+
+  .hint { text-align:center; font-size:12px; opacity:0.7; margin-top:8px; }
+</style>
+</head>
+<body>
+  <h1>Loop2Go — Mixer (4 Channels, FX, Playhead)</h1>
+  <div class="sub">Scroll horizontally on mobile. Bold yellow playhead; orange when a lit step is under playhead.</div>
+
+  <div class="transport">
+    <button id="playBtn" class="btn">Play</button>
+    <button id="stopBtn" class="btn">Stop</button>
+    <div class="bpm">
+      <button id="bpmDown" class="btn">−</button>
+      <input id="bpm" type="number" value="120" min="40" max="240" />
+      <button id="bpmUp" class="btn">+</button>
+    </div>
+  </div>
+
+  <div class="mixer" id="mixer"></div>
+  <div class="hint">Tip: Double-tap a knob to reset. Volume range −24 dB → +12 dB. Filter 200 Hz → 20 kHz.</div>
+
+<script>
+/* ===================== Audio Core ===================== */
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+const audioCtx = new AudioCtx();
+const master = audioCtx.createGain();
+master.gain.value = 1;
+master.connect(audioCtx.destination);
+
+function dbToGain(db){ return Math.pow(10, db/20); }
+
+/* ===================== Channel Model ===================== */
+const CHANNEL_DEFS = [
+  { id:'kick',   title:'Kick',   defaultSample:'kick'   },
+  { id:'bass',   title:'Bass',   defaultSample:'strings'},
+  { id:'snare',  title:'Snare',  defaultSample:'snare'  },
+  { id:'chords', title:'Chords', defaultSample:'violin' }
+];
+
+const SAMPLE_OPTIONS = [
+  {value:'kick',   label:'Kick (Low Sine)'},
+  {value:'snare',  label:'Snare (Noise)'},
+  {value:'hihat',  label:'Hi-Hat (High Noise)'},
+  {value:'strings',label:'Strings (Sawtooth)'},
+  {value:'violin', label:'Violin (Square)'}
+];
+
+const channels = []; // populated by UI factory
+
+/* ===================== Dummy Tone Gen ===================== */
+function playDummySample(type, time, dest){
+  const dur = 0.25;
+
+  if(type === 'kick'){
+    const o = audioCtx.createOscillator(); o.type = 'sine';
+    o.frequency.setValueAtTime(120, time);
+    o.frequency.exponentialRampToValueAtTime(50, time+dur);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(1, time);
+    g.gain.exponentialRampToValueAtTime(0.001, time+dur);
+    o.connect(g).connect(dest);
+    o.start(time); o.stop(time+dur);
+    return;
+  }
+
+  if(type === 'snare' || type === 'hihat'){
+    const buf = audioCtx.createBuffer(1, Math.max(1, audioCtx.sampleRate * dur), audioCtx.sampleRate);
+    const d = buf.getChannelData(0);
+    for(let i=0;i<d.length;i++){ d[i] = (Math.random()*2 - 1)*(1 - i/d.length); }
+    const src = audioCtx.createBufferSource(); src.buffer = buf;
+    const g = audioCtx.createGain(); g.gain.setValueAtTime(0.9, time); g.gain.exponentialRampToValueAtTime(0.001, time+dur);
+    if(type === 'hihat'){
+      const hp = audioCtx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value = 7000;
+      src.connect(hp).connect(g).connect(dest);
+    } else {
+      src.connect(g).connect(dest);
+    }
+    src.start(time); src.stop(time+dur);
+    return;
+  }
+
+  if(type === 'strings'){
+    const o = audioCtx.createOscillator(); o.type='sawtooth';
+    o.frequency.setValueAtTime(110, time);
+    const g = audioCtx.createGain(); g.gain.setValueAtTime(0.5, time); g.gain.exponentialRampToValueAtTime(0.001, time+dur);
+    o.connect(g).connect(dest); o.start(time); o.stop(time+dur);
+    return;
+  }
+
+  if(type === 'violin'){
+    const o = audioCtx.createOscillator(); o.type='square';
+    o.frequency.setValueAtTime(220, time);
+    const g = audioCtx.createGain(); g.gain.setValueAtTime(0.35, time); g.gain.exponentialRampToValueAtTime(0.001, time+dur);
+    o.connect(g).connect(dest); o.start(time); o.stop(time+dur);
+    return;
+  }
+}
+
+/* ===================== UI: Knob Factory ===================== */
+function createKnob(canvas, readoutEl, opts){
+  const ctx = canvas.getContext('2d');
+  const { min, max, initial, map, format, onChange } = opts;
+  let value = initial;
+  let angle = 0;
+  const minA = -135 * Math.PI/180, maxA = 135 * Math.PI/180;
+  let dragging = false, lastY = 0;
+
+  function draw(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    const cx = canvas.width/2, cy = canvas.height/2, r = Math.min(cx,cy)-10;
+    // body
+    ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2);
+    ctx.fillStyle = '#071a36'; ctx.fill();
+    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(32,224,255,0.9)';
+    ctx.shadowBlur = 12; ctx.shadowColor = 'rgba(32,224,255,0.25)'; ctx.stroke(); ctx.shadowBlur = 0;
+    // marker
+    const mx = cx + (r-10)*Math.cos(angle - Math.PI/2);
+    const my = cy + (r-10)*Math.sin(angle - Math.PI/2);
+    ctx.beginPath(); ctx.arc(mx,my,6,0,Math.PI*2); ctx.fillStyle='rgba(32,224,255,0.98)'; ctx.fill();
+  }
+  function setFromValue(v){
+    value = Math.min(max, Math.max(min, v));
+    const norm = (value - min) / (max - min);
+    angle = minA + norm * (maxA - minA);
+    onChange(map(value));
+    readoutEl.textContent = format(value);
+    draw();
+  }
+  function nudge(dy){
+    const step = (max-min) * 0.01;
+    setFromValue(value - dy * step);
+  }
+
+  canvas.addEventListener('mousedown', e=>{ dragging=true; lastY=e.clientY; });
+  window.addEventListener('mouseup', ()=> dragging=false);
+  window.addEventListener('mousemove', e=>{ if(!dragging) return; nudge(e.clientY-lastY); lastY=e.clientY; });
+
+  canvas.addEventListener('touchstart', e=>{ dragging=true; lastY=e.touches[0].clientY; e.preventDefault(); }, {passive:false});
+  window.addEventListener('touchend', ()=> dragging=false);
+  window.addEventListener('touchmove', e=>{ if(!dragging) return; nudge(e.touches[0].clientY-lastY); lastY=e.touches[0].clientY; }, {passive:false});
+
+  canvas.addEventListener('dblclick', ()=> setFromValue(initial));
+  // initial
+  setFromValue(initial);
+}
+
+/* ===================== UI: Channel Strip Factory ===================== */
+const mixerEl = document.getElementById('mixer');
+
+function createStrip(def){
+  const stripEl = document.createElement('div');
+  stripEl.className = 'strip';
+
+  const title = document.createElement('h2');
+  title.textContent = def.title;
+  stripEl.appendChild(title);
+
+  // selector
+  const sel = document.createElement('select');
+  SAMPLE_OPTIONS.forEach(o=>{
+    const opt = document.createElement('option');
+    opt.value = o.value; opt.textContent = o.label;
+    sel.appendChild(opt);
+  });
+  sel.value = def.defaultSample;
+  stripEl.appendChild(sel);
+
+  // audio nodes
+  const chanGain = audioCtx.createGain(); chanGain.gain.value = 1;
+  const filter = audioCtx.createBiquadFilter(); filter.type='lowpass'; filter.frequency.value = 20000;
+  chanGain.connect(filter).connect(master);
+
+  // state
+  const state = {
+    id:def.id, title:def.title, selectedSample:def.defaultSample,
+    steps: new Array(64).fill(false),
+    els: [], // cell elements
+    gainNode: chanGain, filterNode: filter,
+    muted:false, lastGain:1
+  };
+
+  sel.addEventListener('change', e=> state.selectedSample = e.target.value);
+
+  // controls row: volume knob, filter knob, mute
+  const row = document.createElement('div');
+  row.className='row';
+
+  const volWrap = document.createElement('div'); volWrap.className='knob-wrap';
+  const volKnob = document.createElement('canvas'); volKnob.className='knob'; volKnob.width=100; volKnob.height=100;
+  const volRead = document.createElement('div'); volRead.className='readout'; volWrap.appendChild(volKnob);
+  const volLbl = document.createElement('div'); volLbl.style.fontSize='12px'; volLbl.style.opacity='0.8'; volLbl.textContent='Volume';
+  volWrap.appendChild(volLbl); volWrap.appendChild(volRead);
+
+  const filWrap = document.createElement('div'); filWrap.className='knob-wrap';
+  const filKnob = document.createElement('canvas'); filKnob.className='knob'; filKnob.width=100; filKnob.height=100;
+  const filRead = document.createElement('div'); filRead.className='readout'; filWrap.appendChild(filKnob);
+  const filLbl = document.createElement('div'); filLbl.style.fontSize='12px'; filLbl.style.opacity='0.8'; filLbl.textContent='Filter';
+  filWrap.appendChild(filLbl); filWrap.appendChild(filRead);
+
+  const muteBtn = document.createElement('button'); muteBtn.className='mute'; muteBtn.textContent='Mute';
+
+  row.appendChild(volWrap); row.appendChild(filWrap); row.appendChild(muteBtn);
+  stripEl.appendChild(row);
+
+  // grid
+  const grid = document.createElement('div'); grid.className='grid';
+  for(let r=0;r<8;r++){
+    for(let c=0;c<8;c++){
+      const idx = r*8 + c;
+      const cell = document.createElement('div'); cell.className='cell';
+      cell.addEventListener('click', ()=>{
+        state.steps[idx] = !state.steps[idx];
+        cell.classList.toggle('active', state.steps[idx]);
+      });
+      grid.appendChild(cell);
+      state.els.push(cell);
+    }
+  }
+  stripEl.appendChild(grid);
+
+  /* Hook knobs */
+  createKnob(volKnob, volRead, {
+    min:-24, max:12, initial:0,
+    map: db => dbToGain(db),
+    format: db => db.toFixed(1)+' dB',
+    onChange: g => {
+      state.lastGain = g;
+      if(!state.muted) state.gainNode.gain.setTargetAtTime(g, audioCtx.currentTime, 0.02);
+    }
+  });
+
+  createKnob(filKnob, filRead, {
+    min:200, max:20000, initial:20000,
+    map: hz => hz,
+    format: hz => (hz>=1000? (hz/1000).toFixed(1)+' kHz' : Math.round(hz)+' Hz'),
+    onChange: hz => state.filterNode.frequency.setTargetAtTime(hz, audioCtx.currentTime, 0.02)
+  });
+
+  muteBtn.addEventListener('click', ()=>{
+    state.muted = !state.muted;
+    if(state.muted){
+      state.gainNode.gain.cancelScheduledValues(audioCtx.currentTime);
+      state.gainNode.gain.setValueAtTime(0, audioCtx.currentTime);
+      muteBtn.classList.add('muted');
+      muteBtn.textContent = 'Muted';
+    } else {
+      state.gainNode.gain.setTargetAtTime(state.lastGain, audioCtx.currentTime, 0.02);
+      muteBtn.classList.remove('muted');
+      muteBtn.textContent = 'Mute';
+    }
+  });
+
+  // defaults
+  state.selectedSample = def.defaultSample;
+
+  mixerEl.appendChild(stripEl);
+  channels.push(state);
+}
+
+/* Build all strips */
+CHANNEL_DEFS.forEach(createStrip);
+
+/* ===================== Transport / Sequencer ===================== */
+const playBtn = document.getElementById('playBtn');
+const stopBtn = document.getElementById('stopBtn');
+const bpmInput = document.getElementById('bpm');
+const bpmUp = document.getElementById('bpmUp');
+const bpmDown = document.getElementById('bpmDown');
+
+let isRunning = false;
+let step = 0;        // 0..63
+let tickTimer = null;
+
+function clearPlayhead(){
+  channels.forEach(ch=>{
+    ch.els.forEach(el=> el.classList.remove('playhead')); // active class preserved
+  });
+}
+
+function setPlayheadColumn(col){
+  channels.forEach(ch=>{
+    for(let r=0;r<8;r++){
+      const idx = r*8 + col;
+      const el = ch.els[idx];
+      el.classList.add('playhead');
+      // (active blending handled by CSS: .active.playhead -> orange)
+    }
+  });
+}
+
+function scheduleTick(){
+  const bpm = parseFloat(bpmInput.value)||120;
+  const secondsPerStep = (60/bpm)/2; // 8th-note steps
+
+  const now = audioCtx.currentTime;
+
+  // compute current column (0..7), move playhead vertically across all rows at this column
+  const col = step % 8;
+
+  // Visuals: reset all, then set current column playhead
+  clearPlayhead();
+  setPlayheadColumn(col);
+
+  // Trigger: for each channel, for every row in this column, if cell is active -> play
+  channels.forEach(ch=>{
+    for(let r=0;r<8;r++){
+      const idx = r*8 + col;
+      if(ch.steps[idx] && !ch.muted){
+        playDummySample(ch.selectedSample, now + 0.002, ch.gainNode);
+      }
+    }
+  });
+
+  // advance: go to next column (and implicitly through rows via time)
+  step = (step + 1) % 64;
+  tickTimer = setTimeout(scheduleTick, secondsPerStep * 1000);
+}
+
+/* Controls */
+playBtn.addEventListener('click', async ()=>{
+  if(audioCtx.state === 'suspended') await audioCtx.resume();
+  if(isRunning) return;
+  isRunning = true;
+  scheduleTick();
+});
+stopBtn.addEventListener('click', ()=>{
+  if(!isRunning) return;
+  isRunning = false;
+  if(tickTimer) clearTimeout(tickTimer);
+  tickTimer = null;
+  clearPlayhead();
+  step = 0;
+});
+
+bpmUp.addEventListener('click', ()=>{
+  bpmInput.value = Math.min(240, (parseInt(bpmInput.value||120,10)+1));
+});
+bpmDown.addEventListener('click', ()=>{
+  bpmInput.value = Math.max(40, (parseInt(bpmInput.value||120,10)-1));
+});
+
+/* Optional: start paused; user must tap Play for mobile autoplay policies */
+</script>
+</body>
+</html>
